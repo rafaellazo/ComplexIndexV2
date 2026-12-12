@@ -4,7 +4,6 @@ import uuid
 import shutil
 import zipfile
 import re
-from django.core.files import File
 from django.http import JsonResponse, HttpResponseNotAllowed
 from django.shortcuts import render, redirect
 from django.contrib.auth.decorators import login_required, user_passes_test
@@ -14,9 +13,10 @@ from django.conf import settings
 from django.db import models, IntegrityError
 from ..models import Company, TotalCountReport, Report, Workspace, WorkspaceMembership, TotalCount, ConcealmentReview, ExpertWord
 from ..forms import IndividualReportUploadForm, ZipUploadForm, ComparativeAnalysisForm
-from ..main import process_report, process_zip
+from ..main import process_upload, process_zip_item, process_zip
 from ..coinertia import run_longitudinal_coinertia_analysis, compare_company_across_years
 from ..workspace_utils import get_active_workspace, is_expert_user
+from ..report_metrics import eligible, indices
 from ..utils import calcular_complejidad_general
 from User.models import Expert, PROFESSION_CHOICES
 
@@ -32,6 +32,7 @@ def get_recent_reports_data(current_ws, limit=5):
         .select_related('company')
         .order_by('-upload_date', '-id')[:limit]
     )
+    valid = set(eligible(Report.objects.filter(pk__in=recent_reports_qs)).values_list("pk", flat=True))
     recent_reports = []
     for rep in recent_reports_qs:
         comp_name = rep.company.name if rep.company else "Sin empresa"
@@ -44,14 +45,9 @@ def get_recent_reports_data(current_ws, limit=5):
             initials = "EX"
 
         rw = rep.total_words or 0
-        ru = rep.unique_words or 0
-        rt = rep.technical_words_count or 0
-        rdiv = (ru / rw) if rw > 0 else 0.0
-        rread = max(0.0, min(1.0, 1.0 - rep.inflesz_score)) if rep.inflesz_score is not None else 0.0
-        rtech = (rt / rw) if rw > 0 else 0.0
-        rc_score = calcular_complejidad_general(rdiv, rread, rtech)
+        rc_score = indices(rep)["complexity_general"] if rep.pk in valid else None
 
-        if rw == 0:
+        if rc_score is None:
             status_text = "Pendiente"
             status_tone = "pending"
             progress_pct = 24
@@ -74,7 +70,7 @@ def get_recent_reports_data(current_ws, limit=5):
             'report_name': rep.name or "Memoria de gestión",
             'year': rep.year or "-",
             'total_words': f"{rw:,}".replace(',', '.') if rw > 0 else "0",
-            'complexity_index': f"{rc_score:.3f}",
+            'complexity_index': f"{rc_score:.3f}" if rc_score is not None else '—',
             'status_text': status_text,
             'status_tone': status_tone,
             'progress_pct': progress_pct,
@@ -91,7 +87,8 @@ def panel_view(request):
     total_reports = Report.objects.filter(workspace=current_ws).count()
 
     # Agregación global del corpus en el espacio
-    agg = Report.objects.filter(workspace=current_ws).aggregate(
+    corpus = eligible(Report.objects.filter(workspace=current_ws))
+    agg = corpus.aggregate(
         total_words=models.Sum('total_words'),
         total_unique=models.Sum('unique_words'),
         total_technical=models.Sum('technical_words_count'),
@@ -111,17 +108,14 @@ def panel_view(request):
         avg_tech_pct = 0.0
 
     if avg_inflesz_raw is not None:
-        avg_inflesz_display = f"{avg_inflesz_raw:.1f}" if avg_inflesz_raw > 1.0 else f"{avg_inflesz_raw:.3f}"
-        if avg_inflesz_raw <= 0.4:
-            inflesz_status = "Difícil"
-            inflesz_tone = "warn"
-        elif avg_inflesz_raw <= 0.6:
-            inflesz_status = "Moderado"
-            inflesz_tone = "warn"
+        readability_norm = 1.0 - avg_inflesz_raw
+        avg_inflesz_display = f"{readability_norm:.3f}"
+        if readability_norm < 0.3:
+            inflesz_status, inflesz_tone = "Difícil", "warn"
+        elif readability_norm <= 0.7:
+            inflesz_status, inflesz_tone = "Moderado", "warn"
         else:
-            inflesz_status = "Legible"
-            inflesz_tone = "good"
-        readability_norm = max(0.0, min(1.0, 1.0 - avg_inflesz_raw))
+            inflesz_status, inflesz_tone = "Legible", "good"
     else:
         avg_inflesz_display = "--"
         inflesz_status = "Sin datos"
@@ -131,7 +125,7 @@ def panel_view(request):
     diversity_norm = (total_unique_agg / total_words_agg) if total_words_agg > 0 else 0.0
     tech_norm = (total_tech_agg / total_words_agg) if total_words_agg > 0 else 0.0
     global_complexity = calcular_complejidad_general(diversity_norm, readability_norm, tech_norm)
-    avg_complexity_score = round(global_complexity * 100, 1) if total_reports > 0 else 0.0
+    avg_complexity_score = round(global_complexity * 100, 1) if total_words_agg > 0 else 0.0
 
     # Expedientes recientes para la tabla del observatorio
     recent_reports = get_recent_reports_data(current_ws, limit=5)
@@ -149,25 +143,17 @@ def panel_view(request):
                 'level': lvl
             })
     else:
-        high_counts = TotalCount.objects.filter(workspace=current_ws).exclude(
-            word__in=['de', 'la', 'el', 'y', 'en', 'a', 'los', 'del', 'las', 'por', 'un', 'para', 'con', 'no', 'una', 'su', 'al', 'lo', 'se', 'que']
-        ).order_by('-quantity')[:4]
+        high_counts = (TotalCountReport.objects.filter(report__in=corpus, quantity__gt=0)
+                       .values("word").annotate(freq=models.Sum("quantity")).order_by("-freq", "word")[:4])
         if high_counts.exists():
-            max_q = max(h.quantity for h in high_counts) or 1
+            max_q = max(h["freq"] for h in high_counts) or 1
             for h in high_counts:
-                lvl = min(100, max(25, int((h.quantity / max_q) * 88)))
+                lvl = min(100, max(25, int((h["freq"] / max_q) * 88)))
                 opacity_signals.append({
-                    'term': h.word.capitalize(),
-                    'count': f"{h.quantity:,}".replace(',', '.') + " apariciones",
+                    'term': h["word"].capitalize(),
+                    'count': f"{h['freq']:,}".replace(',', '.') + " apariciones",
                     'level': lvl
                 })
-        else:
-            opacity_signals = [
-                {'term': 'Salvo error u omisión', 'count': '18 apariciones', 'level': 78},
-                {'term': 'A juicio de la administración', 'count': '14 apariciones', 'level': 62},
-                {'term': 'Circunstancias imprevistas', 'count': '12 apariciones', 'level': 54},
-                {'term': 'En la medida de lo posible', 'count': '10 apariciones', 'level': 41},
-            ]
 
     # Barras de señal para el espectro de dispersión
     signal_bars = [28, 45, 38, 62, 51, 73, 58, 81, 66, 78, 70, 88, 74, 83]
@@ -196,6 +182,8 @@ def panel_view(request):
 @login_required
 def upload_view(request):
     current_ws = get_active_workspace(request)
+    if request.method == "POST" and not current_ws:
+        return redirect("workspaces_list")
     individual_form = IndividualReportUploadForm(workspace=current_ws)
     zip_form = ZipUploadForm(workspace=current_ws)
     companies = Company.objects.filter(workspace=current_ws)
@@ -219,15 +207,13 @@ def upload_view(request):
 
                 if existing_report and overwrite:
                     existing_report.name = name
-                    existing_report.file = file
-                    existing_report.save()
                     reporte = existing_report
                 else:
                     reporte = individual_form.save(commit=False)
                     reporte.workspace = current_ws
-                    reporte.save()
+                    reporte.name = name
 
-                res = process_report(reporte.file.path, reporte)
+                res = process_upload(file, reporte)
                 if res.get("success"):
                     messages.success(
                         request,
@@ -247,15 +233,11 @@ def upload_view(request):
                 company = zip_form.cleaned_data["company"]
                 overwrite = zip_form.cleaned_data.get("overwrite", False)
 
-                zip_dir = os.path.join(settings.MEDIA_ROOT, "zip_uploads")
-                os.makedirs(zip_dir, exist_ok=True)
-                zip_path = os.path.join(zip_dir, zip_file.name)
-
-                with open(zip_path, "wb+") as destination:
-                    for chunk in zip_file.chunks():
-                        destination.write(chunk)
-
-                stats = process_zip(zip_path, company, overwrite=overwrite, workspace=current_ws)
+                try:
+                    stats = process_zip(zip_file, company, overwrite=overwrite, workspace=current_ws)
+                except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+                    messages.error(request, f"No se pudo leer el ZIP: {exc}")
+                    return redirect("upload")
 
                 msg_parts = [f"Archivo ZIP procesado: {stats['processed']} reporte(s) importado(s) exitosamente."]
                 if stats['skipped'] > 0:
@@ -339,6 +321,7 @@ def prepare_zip_batch_view(request):
         manifest = {
             "batch_id": batch_id,
             "workspace_id": current_ws.id if current_ws else None,
+            "user_id": request.user.pk,
             "company_id": company.id if company else None,
             "overwrite": overwrite,
             "total_files": len(pdf_files),
@@ -394,6 +377,10 @@ def process_zip_item_view(request):
     with open(manifest_path, "r", encoding="utf-8") as mf:
         manifest = json.load(mf)
 
+    if (not current_ws or manifest.get("workspace_id") != current_ws.id
+            or manifest.get("user_id") != request.user.pk or file_rel_path not in manifest["files"]):
+        return JsonResponse({"success": False, "error": "Archivo ajeno al lote activo."}, status=403)
+
     target_abs_path = os.path.normpath(os.path.join(batch_dir, file_rel_path))
     if not target_abs_path.startswith(os.path.normpath(batch_dir)) or not os.path.isfile(target_abs_path):
         return JsonResponse({"success": False, "error": "Archivo no encontrado en el lote"}, status=404)
@@ -404,31 +391,12 @@ def process_zip_item_view(request):
     filename = os.path.basename(file_rel_path)
 
     try:
-        existing_report = None
-        if company:
-            existing_report = Report.objects.filter(workspace=current_ws, company=company, name=filename).first()
-        else:
-            existing_report = Report.objects.filter(workspace=current_ws, name=filename).first()
-
-        if existing_report and not overwrite:
-            return JsonResponse({
-                "success": True,
-                "skipped": True,
-                "filename": filename,
-                "message": "Omitido: ya existe un reporte con este nombre en el espacio de trabajo."
-            })
-
-        with open(target_abs_path, "rb") as f:
-            django_file = File(f)
-            if existing_report and overwrite:
-                report = existing_report
-                report.file.save(filename, django_file, save=False)
-            else:
-                report = Report(workspace=current_ws, company=company, name=filename)
-                report.file.save(filename, django_file, save=False)
-            report.save()
-
-        res = process_report(report.file.path, report)
+        if company_id and not company:
+            raise ValueError("La empresa del lote ya no está disponible.")
+        report, res = process_zip_item(target_abs_path, company, overwrite, current_ws)
+        if res.get("skipped"):
+            return JsonResponse({"success": True, "skipped": True, "filename": filename,
+                                 "message": "Ya existe un reporte con este nombre."})
 
         if res.get("success"):
             return JsonResponse({
@@ -483,7 +451,11 @@ def finish_zip_batch_view(request):
     if batch_id and re.match(r"^[a-zA-Z0-9_\-]+$", batch_id):
         base_batches_dir = os.path.join(settings.MEDIA_ROOT, "zip_batches")
         batch_dir = os.path.join(base_batches_dir, batch_id)
-        if os.path.exists(batch_dir):
+        manifest_path = os.path.join(batch_dir, "manifest.json")
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, encoding="utf-8") as stream:
+                if json.load(stream).get("user_id") != request.user.pk:
+                    return JsonResponse({"success": False}, status=403)
             shutil.rmtree(batch_dir, ignore_errors=True)
 
     return JsonResponse({"success": True})

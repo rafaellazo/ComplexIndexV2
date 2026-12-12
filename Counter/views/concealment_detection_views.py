@@ -1,5 +1,6 @@
 from django.contrib.auth.decorators import login_required
 from django.shortcuts import render, get_object_or_404
+from django.db import transaction
 from django.db.models import Sum, Q
 from django.db.models.functions import Trim
 from django.http import JsonResponse
@@ -19,6 +20,7 @@ from ..workspace_utils import get_active_workspace
 
 
 @login_required
+@transaction.atomic
 def concealment_detection_view(request):
     current_ws = get_active_workspace(request)
     # Denegar por defecto: todo (reportes, años y listas) queda acotado al espacio activo.

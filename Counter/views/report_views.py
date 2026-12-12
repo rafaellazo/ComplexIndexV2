@@ -136,7 +136,7 @@ def update_report(request, report_id):
         report.year = data.get("year", report.year)
         company_id = data.get("company")
         if company_id:
-            report.company = Company.objects.get(id=company_id)
+            report.company = Company.objects.get(id=company_id, workspace=current_ws)
         else:
             report.company = None
         report.save()

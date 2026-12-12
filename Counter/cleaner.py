@@ -1,10 +1,11 @@
 import os
+from functools import lru_cache
 import re
 import unicodedata
 
 try:
     from spellchecker import SpellChecker
-    _spell = SpellChecker(language='es')
+    _spell = SpellChecker(language='es', distance=1)
 except Exception:
     _spell = None
 
@@ -61,6 +62,7 @@ def _distancia_edicion_1(s1: str, s2: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=65536)
 def en_diccionario_es(w: str) -> bool:
     """Valida si una palabra o su forma lematizada/singular/infinitivo pertenece al diccionario en español."""
     if not DICCIONARIO_ES_NORMALIZADO:
@@ -380,6 +382,17 @@ def es_palabra_valida_espanol(word: str, stopwords_normalizadas: set) -> bool:
     return True
 
 
+@lru_cache(maxsize=32768)
+def _correccion_ocr(token):
+    # Desempate estable entre Windows y Linux. Evitar búsquedas sobre residuos largos.
+    if len(token) > 35:
+        return None
+    candidates = _spell.candidates(token)
+    if candidates:
+        return min(candidates, key=lambda w: (-_spell.word_frequency[w], w))
+    return None
+
+
 def procesar_palabra_individual(token: str, stopwords_normalizadas: set) -> list[str]:
     """
     Normaliza, sanea y valida un token individual extraído del texto o de la base de datos.
@@ -445,7 +458,7 @@ def procesar_palabra_individual(token: str, stopwords_normalizadas: set) -> list
     palabras_corregidas = []
     for p in partes_desdobladas:
         if not en_diccionario_es(p) and p not in ACRONIMOS_VALIDOS and len(p) >= 5 and _spell:
-            cand = _spell.correction(p)
+            cand = _correccion_ocr(p)
             if cand:
                 cand_norm = quitar_tildes(cand.lower())
                 if (en_diccionario_es(cand_norm) or cand_norm in ACRONIMOS_VALIDOS) and _distancia_edicion_1(p, cand_norm):
@@ -480,8 +493,10 @@ def extraer_palabras_limpias(texto: str, stopwords_normalizadas: set) -> list[st
 
     # 3. Procesar y filtrar cada palabra
     palabras_finales = []
+    cache = {}
     for token in tokens:
-        validadas = procesar_palabra_individual(token, stopwords_normalizadas)
-        palabras_finales.extend(validadas)
+        if token not in cache:
+            cache[token] = procesar_palabra_individual(token, stopwords_normalizadas)
+        palabras_finales.extend(cache[token])
 
     return palabras_finales

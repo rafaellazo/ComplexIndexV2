@@ -1,63 +1,57 @@
 from django.core.paginator import Paginator
-from django.db.models import Count, Q, Sum, Avg
-from django.db.models.functions import Trim
-from itertools import chain
+from django.db.models import Sum, Count
+from django.db.models.functions import Trim, Lower
+from ..cleaner import quitar_tildes
+from ..report_metrics import eligible, indices
 from django.contrib.auth.decorators import login_required
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 import openpyxl
 
-from ..models import TotalCount, Company, ExpertWord, Expert, TotalCountReport, Report
+from ..models import Company, ExpertWord, TotalCountReport, Report
 from ..workspace_utils import get_active_workspace
 
 
+def selected_reports(request):
+    reports = Report.objects.filter(workspace=get_active_workspace(request))
+    for param, field in (("selected_year", "year"), ("company", "company_id")):
+        value = request.GET.get(param)
+        if value:
+            if not value.isdecimal():
+                return reports.none()
+            reports = reports.filter(**{field: value})
+    return reports
+
+
+def valid_ids(request):
+    if not hasattr(request, "_valid_report_ids"):
+        request._valid_report_ids = list(eligible(selected_reports(request)).values_list("pk", flat=True))
+    return request._valid_report_ids
+
+
 def get_filtered_total_counts(request):
-    """
-    Aplica filtros sobre los reportes (año, empresa, lista de experto) y devuelve un conteo agrupado por palabra.
-    Aislado por el espacio de trabajo activo.
-    """
-    current_ws = get_active_workspace(request)
-    # Denegar por defecto: sin espacio activo no hay nada que contar.
-    queryset = TotalCountReport.objects.filter(report__workspace=current_ws)
+    rows = TotalCountReport.objects.filter(report_id__in=valid_ids(request), quantity__gt=0)
+    name = request.GET.get("selected_list")
+    if name:
+        lists = ExpertWord.objects.filter(workspace=get_active_workspace(request))
+        if name.startswith("id:") and name[3:].isdecimal():
+            lists = lists.filter(pk=int(name[3:]))
+        else:
+            lists = lists.filter(name=name)
+        terms = {quitar_tildes(str(w).strip().lower()) for group in lists for w in group.words or [] if w}
+        rows = rows.filter(word__in=terms)
+    return rows.values("word").annotate(quantity=Sum("quantity")).order_by("-quantity", "word")
 
-    year = request.GET.get("selected_year")
-    company_id = request.GET.get("company")
-    selected_list_name = request.GET.get("selected_list")
 
-    if year:
-        queryset = queryset.filter(report__year=year)
-    if company_id:
-        queryset = queryset.filter(report__company__id=company_id)
-
-    if selected_list_name:
-        try:
-            # La lista de palabras se busca además dentro del espacio activo:
-            # no se cuestionan vocabularios de otros espacios.
-            expert_word_obj = ExpertWord.objects.filter(
-                workspace=current_ws, name=selected_list_name
-            ).first()
-            if expert_word_obj and expert_word_obj.words:
-                expert_words = [str(w).strip().lower() for w in expert_word_obj.words if w]
-                queryset = queryset.filter(word__in=expert_words)
-            else:
-                return []  # Lista vacía si no hay palabras
-        except Expert.DoesNotExist:
-            return []  # Usuario sin perfil de experto
-
-    # Agrupar por palabra y sumar cantidad
-    total_counts = (
-        queryset
-        .values("word")
-        .annotate(quantity=Sum("quantity"))
-        .order_by("-quantity")
-    )
-
-    return total_counts
+def frequency_stats(rows):
+    stats = rows.aggregate(total=Sum("quantity"), terms=Count("word"))
+    count = stats["terms"] or 0
+    return count, (stats["total"] or 0) / count if count else 0
 
 
 def get_word_average(total_counts, average):
     return {
-        item["word"]: round(item["quantity"] / average, 2) if item["quantity"] > 0 else 0
+        item["word"]: round(item["quantity"] / average, 2) if average > 0 else 0
         for item in total_counts
     }
 
@@ -67,46 +61,14 @@ def get_complexity_metrics(request, offset=0, limit=None):
     Obtiene los reportes filtrados con sus métricas de complejidad calculadas.
     Retorna una lista de diccionarios con datos por reporte dentro del espacio de trabajo activo.
     """
-    from ..utils import calcular_complejidad_general
-    
-    current_ws = get_active_workspace(request)
-    queryset = Report.objects.filter(workspace=current_ws).select_related('company')
-
-    year = request.GET.get("selected_year")
-    company_id = request.GET.get("company")
-    
-    if year:
-        queryset = queryset.filter(year=year)
-    if company_id:
-        queryset = queryset.filter(company__id=company_id)
-    
-    # Ordenar por año descendente y nombre
-    queryset = queryset.order_by('-year', 'company__name', 'name')
+    queryset = (Report.objects.filter(pk__in=valid_ids(request)).select_related("company")
+                .defer("extracted_text").order_by(Lower("company__name"), Lower("name"), "pk"))
     if limit is not None:
         queryset = queryset[offset:offset + limit]
 
     reports_data = []
     
     for report in queryset:
-        diversity_index = 0
-        if report.total_words and report.total_words > 0:
-            diversity_index = round((report.unique_words / report.total_words), 3)
-        
-        if report.inflesz_score is not None:
-            readability_index = round(max(0.0, min(1.0, 1.0 - report.inflesz_score)), 3)
-        else:
-            readability_index = 0.0
-        
-        technical_density = 0
-        if report.total_words and report.total_words > 0:
-            technical_density = round((report.technical_words_count / report.total_words), 3)
-        
-        complexity_general = calcular_complejidad_general(
-            diversity_index, 
-            readability_index, 
-            technical_density
-        )
-        
         reports_data.append({
             "ruc": report.company.ruc if report.company else "N/A",
             "company_name": report.company.name if report.company else "Sin empresa",
@@ -114,14 +76,12 @@ def get_complexity_metrics(request, offset=0, limit=None):
             "report_name": report.name,
             "total_words": report.total_words or 0,
             "unique_words": report.unique_words or 0,
-            "total_sentences": report.total_sentences or 0,
+            "total_sentences": report.total_sentences,
+            "total_syllables": report.total_syllables,
             "avg_word_length": report.avg_word_length or 0,
             "avg_sentence_length": report.avg_sentence_length or 0,
             "technical_words": report.technical_words_count or 0,
-            "complexity_general": complexity_general,
-            "diversity_index": diversity_index,
-            "readability_index": readability_index,
-            "technical_density": technical_density,
+            **indices(report),
         })
     
     return reports_data
@@ -154,28 +114,18 @@ def total_count_view(request):
 
             queryset = get_filtered_total_counts(request)
 
-            if isinstance(queryset, (list, tuple)):
-                words_list = list(queryset)
-            else:
-                if search_query:
-                    queryset = queryset.filter(word__icontains=search_query)
-                if rank_filter == "min5":
-                    queryset = queryset.filter(quantity__gte=5)
-
-                order_prefix = "-" if sort_dir == "desc" else ""
-                if sort_col == "word":
-                    queryset = queryset.order_by(f"{order_prefix}word")
-                else:
-                    queryset = queryset.order_by(f"{order_prefix}quantity")
-
-                if rank_filter == "top50":
-                    queryset = queryset[:50]
-                elif rank_filter == "top100":
-                    queryset = queryset[:100]
-
-                words_list = queryset
-
-            total_items = len(words_list) if isinstance(words_list, (list, tuple)) else words_list.count()
+            _, global_avg = frequency_stats(queryset)
+            if search_query:
+                queryset = queryset.filter(word__icontains=quitar_tildes(search_query))
+            if rank_filter == "min5":
+                queryset = queryset.filter(quantity__gte=5)
+            elif rank_filter in ("top50", "top100"):
+                top = list(queryset.values_list("word", flat=True)[:int(rank_filter[3:])])
+                queryset = queryset.filter(word__in=top)
+            prefix = "-" if sort_dir == "desc" else ""
+            ordering = "word" if sort_col == "word" else "quantity"
+            words_list = queryset.order_by(prefix + ordering, "word")
+            total_items = words_list.count()
 
             if raw_page_size == "all":
                 page_size = min(total_items or 1, 500)
@@ -188,24 +138,6 @@ def total_count_view(request):
 
             paginator = Paginator(words_list, page_size)
             page_obj = paginator.get_page(page_num)
-
-            try:
-                global_avg = float(request.GET.get("global_avg", 0) or 0)
-            except (ValueError, TypeError):
-                global_avg = 0
-
-            if global_avg <= 0:
-                base_calc_qs = TotalCountReport.objects.filter(report__workspace=current_ws)
-                y = request.GET.get("selected_year")
-                c = request.GET.get("company")
-                if y:
-                    base_calc_qs = base_calc_qs.filter(report__year=y)
-                if c:
-                    base_calc_qs = base_calc_qs.filter(report__company__id=c)
-                agg = base_calc_qs.aggregate(total_q=Sum("quantity"), total_w=Count("word", distinct=True))
-                tq = agg["total_q"] or 0
-                tw = agg["total_w"] or 0
-                global_avg = round(tq / tw, 2) if tw > 0 else 0
 
             words_data = [
                 {
@@ -222,7 +154,7 @@ def total_count_view(request):
                 "page": page_obj.number,
                 "total_pages": paginator.num_pages,
                 "page_size": page_size,
-                "average": global_avg,
+                "average": round(global_avg, 2),
                 "words": words_data,
             })
 
@@ -250,8 +182,8 @@ def total_count_view(request):
             reverse_sort = (sort_dir == "desc")
             if sort_col == "ruc":
                 metrics.sort(key=lambda x: str(x.get("ruc", "")), reverse=reverse_sort)
-            elif sort_col == "company":
-                metrics.sort(key=lambda x: (str(x.get("company_name", "")).lower(), str(x.get("report_name", "")).lower()), reverse=reverse_sort)
+            elif sort_col == "company" and reverse_sort:
+                metrics.reverse()
             elif sort_col == "year":
                 metrics.sort(key=lambda x: str(x.get("year", "")), reverse=reverse_sort)
             elif sort_col == "complexity":
@@ -292,37 +224,16 @@ def total_count_view(request):
 
     reports_qs = Report.objects.filter(workspace=current_ws)
     companies_qs = Company.objects.filter(workspace=current_ws)
-    expert_lists = ExpertWord.objects.filter(workspace=current_ws)
+    expert_lists = ExpertWord.objects.filter(workspace=current_ws).select_related("expert__user")
 
-    years = reports_qs.values_list("year", flat=True).distinct().order_by("-year")
+    years = reports_qs.exclude(year__isnull=True).values_list("year", flat=True).distinct().order_by("-year")
     companies = companies_qs.filter(report__isnull=False).distinct().annotate(clean_name=Trim("name")).order_by("clean_name")
 
     selected_list_name = request.GET.get("selected_list")
     selected_year = request.GET.get("selected_year")
     selected_company_id = request.GET.get("company")
 
-    # Cálculo ágil de totales para estadísticas
-    if isinstance(total_counts_qs, (list, tuple)):
-        total_quantity = sum(item["quantity"] for item in total_counts_qs)
-        total_words_count = len(total_counts_qs)
-    else:
-        base_calc_qs = TotalCountReport.objects.filter(report__workspace=current_ws)
-        if selected_year:
-            base_calc_qs = base_calc_qs.filter(report__year=selected_year)
-        if selected_company_id:
-            base_calc_qs = base_calc_qs.filter(report__company__id=selected_company_id)
-        if selected_list_name:
-            expert_w = ExpertWord.objects.filter(workspace=current_ws, name=selected_list_name).first()
-            if expert_w and expert_w.words:
-                base_calc_qs = base_calc_qs.filter(word__in=list(expert_w.words))
-            else:
-                base_calc_qs = TotalCountReport.objects.none()
-
-        agg = base_calc_qs.aggregate(total_q=Sum("quantity"), total_w=Count("word", distinct=True))
-        total_quantity = agg["total_q"] or 0
-        total_words_count = agg["total_w"] or 0
-
-    average = round(total_quantity / total_words_count, 2) if total_words_count > 0 else 0
+    total_words_count, average = frequency_stats(total_counts_qs)
 
     # Paginación de palabras para la primera página
     words_paginator = Paginator(total_counts_qs, 25)
@@ -330,17 +241,11 @@ def total_count_view(request):
     word_average = get_word_average(words_page, average)
 
     # Métricas de complejidad optimizadas (primera página rápida)
-    rep_count_qs = Report.objects.filter(workspace=current_ws)
-    if selected_year:
-        rep_count_qs = rep_count_qs.filter(year=selected_year)
-    if selected_company_id:
-        rep_count_qs = rep_count_qs.filter(company__id=selected_company_id)
-    total_complexity_count = rep_count_qs.count()
-
+    total_complexity_count = len(valid_ids(request))
     complexity_page = get_complexity_metrics(request, offset=0, limit=25)
 
     selected_company = None
-    if selected_company_id:
+    if selected_company_id and selected_company_id.isdecimal():
         selected_company = Company.objects.filter(
             id=selected_company_id, workspace=current_ws
         ).first()
@@ -349,7 +254,8 @@ def total_count_view(request):
         "total_counts": words_page,
         "total_words_count": total_words_count,
         "companies": companies,
-        "average": average,
+        "average": round(average, 2),
+        "excluded_count": selected_reports(request).count() - total_complexity_count,
         "word_average": word_average,
         "expert_lists": expert_lists,
         "selected_list_name": selected_list_name,
@@ -367,7 +273,7 @@ def export_total_count_excel(request):
     total_counts = get_filtered_total_counts(request)  # ya devuelve valores agrupados
     total_quantity = sum(item["quantity"] for item in total_counts)
     count = len(total_counts)
-    average = round(total_quantity / count, 2) if count > 0 else 0
+    average = total_quantity / count if count > 0 else 0
     word_average = get_word_average(total_counts, average)
 
     # Crear Excel
@@ -384,7 +290,42 @@ def export_total_count_excel(request):
         ])
 
     ws.append([])
-    ws.append(["", "Promedio total:", average])
+    ws.append(["", "Promedio total:", round(average, 2)])
+
+    metrics_sheet = wb.create_sheet("Índice de complejidad")
+    columns = {
+        "ruc": "RUC", "company_name": "Empresa", "year": "Año", "report_name": "Reporte",
+        "total_words": "Palabras léxicas", "unique_words": "Palabras únicas",
+        "total_sentences": "Oraciones", "total_syllables": "Sílabas estimadas",
+        "avg_word_length": "Longitud media de palabra", "avg_sentence_length": "Palabras por oración",
+        "technical_words": "Términos técnicos distintos", "complexity_general": "Complejidad",
+        "diversity_index": "Diversidad", "readability_index": "Legibilidad (0-1)",
+        "technical_density": "Densidad técnica",
+    }
+    metrics_sheet.append(list(columns.values()))
+    for row_number, report in enumerate(get_complexity_metrics(request), start=2):
+        metrics_sheet.append([report[k] for k in columns])
+        for col_number in range(1, 5):
+            cell = metrics_sheet.cell(row_number, col_number)
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+    for sheet in (ws, metrics_sheet):
+        sheet.freeze_panes = "A2"
+        for cell in sheet[1]:
+            sheet.column_dimensions[cell.column_letter].width = max(18, len(cell.value) + 4)
+    metrics_sheet.column_dimensions["B"].width = 42
+    metrics_sheet.column_dimensions["D"].width = 42
+    metrics_sheet.auto_filter.ref = metrics_sheet.dimensions
+    coverage = wb.create_sheet("Cobertura")
+    coverage.append(["Reportes incluidos", len(valid_ids(request))])
+    coverage.append(["Reportes excluidos", selected_reports(request).count() - len(valid_ids(request))])
+    coverage.append(["Lista de conteo", request.GET.get("selected_list") or "Todas"])
+    coverage["B3"].data_type = "s"
+    coverage.append(["Escala de legibilidad", "0 a 1. Los valores más altos indican mayor legibilidad."])
+    coverage.append(["Frecuencias", "Términos después de aplicar los filtros léxicos."])
+    coverage.append(["Complejidad", "Documento completo. No se limita a la lista de conteo."])
+    coverage.column_dimensions["A"].width = 28
+    coverage.column_dimensions["B"].width = 76
 
     response = HttpResponse(
         content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'

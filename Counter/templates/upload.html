@@ -851,7 +851,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Etapa 2: Procesar cada PDF secuencialmente
                 for (let i = 0; i < files.length; i++) {
                     const relPath = files[i];
-                    const fname = relPath.split('/').pop();
+                    const fname = relPath.split(/[\\/]/).pop();
 
                     zipBatchCurrentFileName.textContent = `{% trans 'Analizando' %}: ${fname}`;
 
@@ -898,6 +898,11 @@ document.addEventListener('DOMContentLoaded', () => {
                                 <span class="truncate text-[#b34a2e] dark:text-[#ff9c76]" title="${fname}">⚠️ ${fname}</span>
                                 <span class="log-badge danger text-[9px] px-2 py-0.5 rounded bg-red-500/10 text-red-500">{% trans "Error" %}</span>
                             `;
+                        }
+                        if (itemData.error) {
+                            const reason = document.createElement('span');
+                            reason.textContent = itemData.error;
+                            logItem.appendChild(reason);
                         }
                         zipBatchLogList.appendChild(logItem);
                         zipBatchLogList.scrollTop = zipBatchLogList.scrollHeight;
