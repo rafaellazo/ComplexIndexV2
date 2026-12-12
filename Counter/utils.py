@@ -7,15 +7,13 @@ from dotenv import load_dotenv
 import fitz  # PyMuPDF
 import pandas as pd
 from openai import OpenAI
-from fuzzywuzzy import fuzz
 from pdf2image import convert_from_path
+from .cleaner import quitar_tildes, limpiar_texto_estructural
 from .models import Province, Company, ExpertWord, TotalCountReport
 from .models import (
     ConcealmentReview,
     ConcealmentParagraphReview
 )
-# Cargar variables de entorno desde .env
-load_dotenv()
 
 from PIL import Image
 
@@ -153,6 +151,7 @@ def extraer_texto_ocr_gpt4omini(path: str) -> str:
     Extrae texto de PDF escaneado usando la API de OpenAI (gpt-4o-mini con visión).
     Verifica previamente que OPENAI_API_KEY esté configurada antes de cualquier intento.
     """
+    load_dotenv()
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key or not api_key.strip() or api_key.strip() in ["TU_API_KEY_AQUI", "tu_api_key_aqui", "None"]:
         return ""
@@ -219,108 +218,61 @@ extraer_texto_ocr_gpt5mini = extraer_texto_ocr_gpt4omini
 
 
 # Extracción de texto inteligente de PDF en capas (Arquitectura Híbrida Página por Página)
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _quality(text):
+    tokens = re.findall(r"\b[a-záéíóúüñ]+\b", text, re.I)
+    if CONTROL.search(text) or (len(tokens) >= 10 and sum(len(t) == 1 for t in tokens) >= len(tokens) / 4):
+        return 0
+    return sum(len(t) >= 3 for t in tokens)
+
+
 def extraer_texto_pdf_inteligente(path: str) -> str:
-    """
-    Pipeline de extracción híbrido e inteligente página por página:
-    1. Para cada página, intenta extracción digital directa con PyMuPDF.
-    2. Si la página es un escaneo (sin texto digital o < 50 chars) o contiene glifos corruptos,
-       aplica OCR local en memoria (PyMuPDF con tessdata/spa).
-    3. Si el OCR local no extrae texto y existe OPENAI_API_KEY válida, usa respaldo OpenAI.
-    Garantiza que documentos híbridos (páginas escaneadas con anexos digitales) se extraigan al 100%.
-    """
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    local_tessdata = os.path.join(base_dir, "tessdata")
-    tessdata_param = local_tessdata if (os.path.isdir(local_tessdata) and os.path.isfile(os.path.join(local_tessdata, "spa.traineddata"))) else None
-
-    paginas_texto = []
-    try:
-        with fitz.open(path) as doc:
-            if len(doc) == 0:
-                return ""
-
-            if not doc.is_pdf:
-                pdf_doc = fitz.open()
-                for img_page in doc:
-                    p = pdf_doc.new_page(width=img_page.rect.width, height=img_page.rect.height)
-                    p.insert_image(p.rect, stream=img_page.get_pixmap().tobytes("png"))
-                doc = pdf_doc
-
-            for idx, page in enumerate(doc):
-                texto_pag = page.get_text() or ""
-                num_control = sum(1 for c in texto_pag if ord(c) < 32 and c not in "\n\r\t")
-                tokens_pag = re.findall(r'\b[a-záéíóúüñA-ZÁÉÍÓÚÜÑ]+\b', texto_pag)
-                ratio_single = (sum(1 for t in tokens_pag if len(t) == 1) / len(tokens_pag)) if len(tokens_pag) >= 10 else 0.0
-
-                # Si la página tiene texto digital sustancial, sin caracteres de control corruptos ni letras espaciadas (kerning roto):
-                if len(texto_pag.strip()) >= 50 and num_control <= 3 and ratio_single < 0.25:
-                    paginas_texto.append(texto_pag.strip())
-                    continue
-
-                # Si la página es escaneo (< 50 caracteres), texto corrupto o kerning roto, aplicamos OCR a esta página:
-                texto_ocr_pag = ""
+    """Evalúa cada página con OCR local y conserva el mejor candidato."""
+    directory = os.path.join(os.path.dirname(__file__), "tessdata")
+    local = os.path.isfile(os.path.join(directory, "spa.traineddata"))
+    pages = []
+    with fitz.open(path) as doc:
+        if doc.needs_pass:
+            raise ValueError("Documento protegido por contraseña.")
+        for page in doc:
+            digital = page.get_text().strip()
+            best = digital
+            score = _quality(best)
+            scan = any(
+                (fitz.Rect(info["bbox"]) & page.rect).get_area() > page.rect.get_area() * .5
+                for info in page.get_image_info()
+            )
+            # Puede haber una cabecera digital sobre un escaneo.
+            threshold = 40 if scan else 8
+            if score < threshold:
                 try:
-                    kwargs = {"language": "spa", "dpi": 150}
-                    if tessdata_param:
-                        kwargs["tessdata"] = tessdata_param
-
-                    # Si el texto digital tenía kerning roto (letras sueltas como 'G u a y a q u i l') o fuentes corruptas:
-                    if ratio_single >= 0.25 or num_control > 3:
-                        pix = page.get_pixmap(dpi=150)
-                        img_doc = fitz.open()
-                        img_page = img_doc.new_page(width=page.rect.width, height=page.rect.height)
-                        img_page.insert_image(img_page.rect, stream=pix.tobytes("png"))
-                        tp_clean = img_page.get_textpage_ocr(**kwargs)
-                        texto_ocr_pag = img_page.get_text(textpage=tp_clean) or ""
-                        img_doc.close()
-                    else:
-                        tp = page.get_textpage_ocr(**kwargs)
-                        texto_ocr_pag = page.get_text(textpage=tp) or ""
-
-                        # Si el OCR en página contiene ruido/glifos binarios, rasterizamos la página a imagen limpia:
-                        num_ctrl_ocr = sum(1 for c in texto_ocr_pag if ord(c) < 32 and c not in "\n\r\t")
-                        if num_ctrl_ocr > 5 or len(texto_ocr_pag.strip()) < 10:
-                            pix = page.get_pixmap(dpi=150)
-                            img_doc = fitz.open()
-                            img_page = img_doc.new_page(width=page.rect.width, height=page.rect.height)
-                            img_page.insert_image(img_page.rect, stream=pix.tobytes("png"))
-                            tp_clean = img_page.get_textpage_ocr(**kwargs)
-                            texto_clean = img_page.get_text(textpage=tp_clean) or ""
-                            img_doc.close()
-                            if len(texto_clean.strip()) > 10:
-                                texto_ocr_pag = texto_clean
-                except Exception:
+                    tp = page.get_textpage_ocr(language="spa", dpi=200, full=True,
+                                               tessdata=directory if local else None)
+                    native = page.get_text(textpage=tp).strip()
+                    if _quality(native) > score:
+                        best, score = native, _quality(native)
+                except (RuntimeError, ValueError, OSError, TypeError):
                     pass
-
-                # Respaldo OpenAI por página si OCR local no obtuvo texto suficiente y hay API Key
-                if (not texto_ocr_pag or len(texto_ocr_pag.strip()) < 20):
-                    api_key = os.getenv("OPENAI_API_KEY")
-                    if api_key and api_key.strip() not in ["", "TU_API_KEY_AQUI", "tu_api_key_aqui", "None"]:
+                if score < threshold:
+                    pix = page.get_pixmap(dpi=250, colorspace=fitz.csGRAY, alpha=False)
+                    image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+                    blank = image.getextrema()[0] >= 245
+                    if not blank and pytesseract:
                         try:
-                            # Intento de visión si fuera necesario
+                            config = f'--tessdata-dir "{directory}"' if local else ""
+                            alt = pytesseract.image_to_string(image, lang="spa", config=config, timeout=90).strip()
+                            if _quality(alt) > score:
+                                best, score = alt, _quality(alt)
+                        except (RuntimeError, OSError):
                             pass
-                        except Exception:
-                            pass
+                    if not blank and ((scan and score < 8) or (not score and not digital)):
+                        raise ValueError(f"Página {page.number + 1} sin texto fiable. Revisar OCR.")
+            if best:
+                pages.append(best)
+    return "\n\n".join(pages)
 
-                if texto_ocr_pag and len(texto_ocr_pag.strip()) >= 20:
-                    paginas_texto.append(texto_ocr_pag.strip())
-                elif texto_pag and len(texto_pag.strip()) > 0 and num_control <= 3:
-                    paginas_texto.append(texto_pag.strip())
-
-        texto_final = "\n\n".join(paginas_texto).strip()
-        if texto_final:
-            return texto_final
-    except Exception as e:
-        print(f"Aviso en extracción híbrida: {e}")
-
-    # Fallback general
-    texto_fallback = extraer_texto_pdf(path)
-    if texto_fallback and len(texto_fallback.strip()) >= 50:
-        return texto_fallback
-    return extraer_texto_ocr_tesseract(path)
-
-
-
-from .cleaner import quitar_tildes, limpiar_texto_estructural
 
 def contar_silabas_palabra(palabra: str) -> int:
     """
@@ -344,21 +296,21 @@ def encontrar_compañia_año(text: str, workspace=None):
     year_match = re.search(r"\b(19|20)\d{2}\b", text)
     year = int(year_match.group()) if year_match else None
 
-    best_score = 0
-    best_company = None
-
-    if workspace:
-        companies = Company.objects.filter(workspace=workspace)
-    else:
-        companies = Company.objects.all()
-
-    for company in companies:
-        score = fuzz.partial_ratio(company.name.lower(), text.lower())
-        if score > best_score and score > 60:
-            best_score = score
-            best_company = company
-
-    return best_company, year
+    if not workspace:
+        return None, year
+    # Evitar asignar automáticamente una empresa por similitud parcial.
+    companies = Company.objects.filter(workspace=workspace)
+    ids = set(re.findall(r"\b\d{13}\b", text))
+    matches = list(companies.filter(ruc__in=ids)[:2])
+    if not matches:
+        normalized = " ".join(quitar_tildes(text.casefold()).split())
+        for company in companies:
+            name = " ".join(quitar_tildes(company.name.casefold()).split())
+            if name and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", normalized):
+                matches.append(company)
+                if len(matches) > 1:
+                    break
+    return (matches[0] if len(matches) == 1 else None), year
 
 
 # Patrón para proteger abreviaturas comunes en español (jurídicas, societarias y académicas)
@@ -414,7 +366,9 @@ def calcular_metricas_complejidad(texto: str) -> dict:
 
     # 3. Palabras totales para métricas oracionales (incluye palabras gramaticales)
     tokens_oracion = re.findall(r'\b[a-záéíóúüñA-ZÁÉÍÓÚÜÑ]+\b', texto_estructural)
-    total_tokens = len(tokens_oracion) if tokens_oracion else 1
+    if not tokens_oracion:
+        return calcular_metricas_complejidad("")
+    total_tokens = len(tokens_oracion)
 
     # 4. Palabras limpias para vocabulario léxico (incluye diéresis y eñe)
     palabras_raw = re.findall(r'\b[a-záéíóúüñA-ZÁÉÍÓÚÜÑ]+\b', texto_limpio)
@@ -497,7 +451,7 @@ def contar_palabras_tecnicas(texto: str, year: int = None, workspace=None) -> in
                 pt_norm = quitar_tildes(pt_lower)
                 # Coincidencia directa o insensible a tildes
                 if pt_lower in palabras_texto or pt_norm in palabras_texto_norm:
-                    palabras_tecnicas_encontradas.add(pt_lower)
+                    palabras_tecnicas_encontradas.add(pt_norm)
 
     return len(palabras_tecnicas_encontradas)
 
