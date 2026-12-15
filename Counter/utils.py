@@ -267,6 +267,38 @@ def extraer_texto_pdf_inteligente(path: str) -> str:
                                 best, score = alt, _quality(alt)
                         except (RuntimeError, OSError):
                             pass
+                    # Detectar paginas vacias con ruido minimo del escaner.
+                    if not blank and not digital and score == 0:
+                        histogram = image.histogram()
+                        pixels = image.width * image.height
+                        ink = sum(histogram[:200]) / pixels
+                        faint = sum(histogram[:240]) / pixels
+                        if ink <= 0.00005 and faint <= 0.0002:
+                            blank = True
+
+                    # Segundo intento para paginas con reconocimiento insuficiente.
+                    if not blank and score < 8 and pytesseract:
+                        pix = page.get_pixmap(
+                            dpi=300, colorspace=fitz.csGRAY, alpha=False
+                        )
+                        retry_image = Image.frombytes(
+                            'L', (pix.width, pix.height), pix.samples
+                        )
+                        for mode in (6, 11):
+                            try:
+                                retry_config = config + f' --psm {mode}'
+                                candidate = pytesseract.image_to_string(
+                                    retry_image, lang='spa',
+                                    config=retry_config, timeout=90
+                                ).strip()
+                                candidate_score = _quality(candidate)
+                                if candidate_score > score:
+                                    best, score = candidate, candidate_score
+                                if score >= 40:
+                                    break
+                            except (RuntimeError, OSError):
+                                continue
+
                     if not blank and ((scan and score < 8) or (not score and not digital)):
                         raise ValueError(f"Página {page.number + 1} sin texto fiable. Revisar OCR.")
             if best:
