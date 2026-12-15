@@ -1,60 +1,41 @@
-from django.core.management.base import BaseCommand
-from django.db import transaction
+import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from Counter.models import Report, TotalCountReport
-from Counter.main import count_words, sincronizar_palabras_total_count
-from Counter.utils import (
-    extraer_texto_pdf_inteligente,
-    calcular_metricas_complejidad,
-    contar_palabras_tecnicas,
-)
-from Counter.cleaner import limpiar_texto_estructural
+from pathlib import Path
+
+from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
 
 
 def _init_worker():
-    import os
     import django
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "ComplexIndex.settings")
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "WordCounter.settings")
     django.setup()
 
 
-def _worker_extract_and_metrics(item):
-    """
-    Función de trabajo aislada para ProcessPoolExecutor.
-    Ejecuta el cómputo intensivo de CPU (PyMuPDF, OCR y análisis lingüístico) en memoria RAM
-    sin interactuar con la base de datos para evitar bloqueos concurrentes.
-    """
-    report_id, file_path, extracted_text_prev, from_file = item
+def _compute(item):
+    # Los procesos secundarios no importan modelos hasta inicializar Django.
+    from Counter.main import analyze
+    from Counter.utils import extraer_texto_pdf_inteligente
+    path, text = item
     try:
-        if from_file and file_path and os.path.exists(file_path):
-            texto = extraer_texto_pdf_inteligente(file_path)
-        else:
-            texto = extracted_text_prev or ""
-
-        if not texto or not texto.strip():
-            return (report_id, "", {}, {}, None)
-
-        texto_limpio = limpiar_texto_estructural(texto)
-        metricas = calcular_metricas_complejidad(texto_limpio)
-        conteo = count_words(texto_limpio)
-        return (report_id, texto_limpio, metricas, conteo, None)
-    except Exception as e:
-        return (report_id, "", {}, {}, str(e))
+        if path is not None:
+            if not path or not Path(path).is_file():
+                raise ValueError("Falta el archivo. No se utilizará texto previo.")
+            text = extraer_texto_pdf_inteligente(path)
+        return analyze(text), None
+    except Exception as exc:
+        return None, str(exc)
 
 
 class Command(BaseCommand):
-    help = (
-        "Reprocesa los reportes existentes aplicando el nuevo motor lingüístico, "
-        "recalculando métricas de legibilidad INFLESZ, complejidad y sincronizando palabras."
-    )
+    help = "Simula por defecto. --apply confirma cada documento junto con sus conteos."
 
     def add_arguments(self, parser):
         parser.add_argument(
             "--workspace-id",
             type=int,
             default=None,
-            help="ID del espacio de trabajo a reprocesar (por defecto todos).",
+            help="ID del espacio de trabajo a reprocesar (obligatorio para aplicar).",
         )
         parser.add_argument(
             "--from-file",
@@ -75,7 +56,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--only-pending",
             action="store_true",
-            help="Filtra solo reportes pendientes sin palabras (total_words NULL).",
+            help="Filtra solo reportes pendientes sin palabras (total_words NULL o cero).",
         )
         parser.add_argument(
             "--report-ids",
@@ -90,231 +71,98 @@ class Command(BaseCommand):
             help="Número de procesos en paralelo para extracción y OCR (ej. --workers 6).",
         )
 
-    def handle(self, *args, **options):
-        ws_id = options["workspace_id"]
-        from_file = options["from_file"]
-        limit = options["limit"]
-        only_residual = options.get("only_residual", False)
-        only_pending = options.get("only_pending", False)
-        report_ids_str = options.get("report_ids")
-        workers = max(1, options.get("workers", 1))
+        parser.add_argument("--only-invalid", action="store_true",
+                            help="Extraer de archivo los excluidos de Conteo, incluidos controles y métricas parciales.")
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--dry-run", action="store_true")
+        mode.add_argument("--apply", action="store_true")
 
-        self.stdout.write(self.style.MIGRATE_HEADING("=== REPROCESAMIENTO LINGÜÍSTICO DE REPORTES ==="))
+    def handle(self, *args, **opts):
+        from Counter.models import Report, ConcealmentReview
+        from Counter.main import ENGINE_VERSION, save_analysis
+        from django.conf import settings
 
-        qs = Report.objects.all().select_related("workspace", "company")
-        if ws_id:
-            qs = qs.filter(workspace_id=ws_id)
-
-        if report_ids_str:
-            ids = [int(i.strip()) for i in report_ids_str.split(",") if i.strip().isdigit()]
-            qs = qs.filter(id__in=ids)
-            from_file = True
-        elif only_residual:
+        apply = opts["apply"]
+        workers = opts["workers"]
+        ws = opts["workspace_id"]
+        if apply and not ws:
+            raise CommandError("Indique --workspace-id antes de aplicar.")
+        if apply and not any(opts[k] for k in ("only_invalid", "only_pending", "only_residual",
+                                                "report_ids", "from_file", "limit")):
+            raise CommandError("Seleccione reportes o indique --from-file para todo el espacio.")
+        if workers < 1 or (opts["limit"] is not None and opts["limit"] < 1):
+            raise CommandError("El límite y los procesos deben ser positivos.")
+        if sum(opts[k] for k in ("only_pending", "only_residual", "only_invalid")) > 1:
+            raise CommandError("Seleccione solo un filtro de estado.")
+        qs = Report.objects.select_related("workspace", "company").order_by("pk")
+        if ws is not None:
+            qs = qs.filter(workspace_id=ws)
+        if opts["report_ids"] is not None:
+            ids = opts["report_ids"].split(",")
+            if not all(v.strip().isdecimal() for v in ids):
+                raise CommandError("Lista de reportes inválida.")
+            qs = qs.filter(pk__in=[int(v) for v in ids])
+        if opts["only_pending"]:
+            qs = qs.filter(Q(total_words=None) | Q(total_words=0))
+        if opts["only_residual"]:
             qs = qs.filter(total_words__gt=0, total_words__lt=20)
-            from_file = True
-        elif only_pending:
-            qs = qs.filter(total_words__isnull=True)
-            from_file = True
-        elif not from_file:
-            # Por defecto procesa los que ya tienen texto extraído (ultra rápido)
+        if opts["only_invalid"]:
+            from Counter.report_metrics import eligible
+            qs = qs.exclude(pk__in=eligible(qs).values("pk"))
+        pdf = any(opts[k] for k in ("only_invalid", "from_file", "report_ids", "only_pending", "only_residual"))
+        if not pdf:
             qs = qs.exclude(extracted_text__isnull=True).exclude(extracted_text="")
-
-        if limit:
-            qs = qs[:limit]
-
-        total = qs.count()
-        self.stdout.write(f"Reportes a reprocesar: {total:,}\n")
-
-        if total == 0:
-            self.stdout.write(self.style.WARNING("No hay reportes que coincidan con los criterios."))
-            return
-
-        procesados = 0
-        errores = 0
-        palabras_pendientes_ws = {}
-
-        if workers > 1:
-            import multiprocessing
-            self.stdout.write(f"Iniciando procesamiento acelerado con {workers} procesos concurrentes en CPU (contexto fork)...\n")
-            items = [
-                (
-                    r.id,
-                    r.file.path if (r.file and os.path.exists(r.file.path)) else None,
-                    r.extracted_text,
-                    from_file,
-                )
-                for r in qs
-            ]
-            reports_dict = {r.id: r for r in qs}
-
-            ctx = multiprocessing.get_context("fork")
-            with ctx.Pool(processes=workers) as pool:
-                for rep_id, texto_limpio, metricas, conteo, err in pool.imap_unordered(_worker_extract_and_metrics, items, chunksize=1):
-                    r = reports_dict[rep_id]
+        if opts["limit"]:
+            qs = qs[:opts["limit"]]
+        self.stdout.write(f"Motor {ENGINE_VERSION} | {'APLICAR' if apply else 'SIMULACIÓN'} | "
+                          f"{'archivo' if pdf else 'texto almacenado'} | {qs.count()} seleccionados")
+        reviewed = set(ConcealmentReview.objects.values_list("report_id", flat=True))
+        root = Path(settings.MEDIA_ROOT).resolve()
+        pool = multiprocessing.get_context("spawn").Pool(workers, initializer=_init_worker) if workers > 1 else None
+        ok = failed = skipped = 0
+        try:
+            # Acotar memoria y cerrar el cursor de cada lote antes de escribir.
+            ids = list(qs.values_list("pk", flat=True))
+            size = max(8, workers * 2)
+            for start in range(0, len(ids), size):
+                batch = Report.objects.select_related("workspace", "company").filter(
+                    pk__in=ids[start:start+size]).order_by("pk")
+                if ws is not None:
+                    batch = batch.filter(workspace_id=ws)
+                pending = []
+                for report in batch:
+                    if report.pk in reviewed:
+                        skipped += 1
+                        self.stdout.write(f"{report.pk}: omitido por revisión manual")
+                        continue
+                    path = None
+                    if pdf:
+                        path = ""
+                        if report.file:
+                            candidate = (root / report.file.name).resolve()
+                            if candidate.is_relative_to(root):
+                                path = str(candidate)
+                    pending.append((report, (path, "" if pdf else report.extracted_text)))
+                items = [item for _, item in pending]
+                results = pool.map(_compute, items) if pool else map(_compute, items)
+                for (report, _), (result, error) in zip(pending, results):
                     try:
-                        if err:
-                            errores += 1
-                            self.stdout.write(self.style.ERROR(f"Error en reporte ID {r.id}: {err}"))
-                            continue
-
-                        with transaction.atomic():
-                            if not texto_limpio or not texto_limpio.strip():
-                                r.extracted_text = ""
-                                r.total_words = 0
-                                r.unique_words = 0
-                                r.total_sentences = 0
-                                r.avg_word_length = 0.0
-                                r.avg_sentence_length = 0.0
-                                r.inflesz_score = 0.0
-                                r.total_syllables = 0
-                                r.technical_words_count = 0
-                                r.save()
-                                procesados += 1
-                                continue
-
-                            r.extracted_text = texto_limpio
-                            r.total_words = metricas.get("total_words", 0)
-                            r.unique_words = metricas.get("unique_words", 0)
-                            r.total_sentences = metricas.get("total_sentences", 0)
-                            r.avg_word_length = metricas.get("avg_word_length", 0)
-                            r.avg_sentence_length = metricas.get("avg_sentence_length", 0)
-                            r.inflesz_score = metricas.get("inverted_inflesz", 0)
-                            r.total_syllables = metricas.get("total_syllables", 0)
-                            r.technical_words_count = contar_palabras_tecnicas(
-                                texto_limpio, r.year, workspace=r.workspace
-                            )
-                            r.save()
-
-                            palabras_previas = set(
-                                TotalCountReport.objects.filter(report=r).values_list("word", flat=True)
-                            )
-                            palabras_actuales = set(conteo.keys())
-                            palabras_eliminadas = palabras_previas - palabras_actuales
-                            if palabras_eliminadas:
-                                TotalCountReport.objects.filter(report=r, word__in=palabras_eliminadas).delete()
-
-                            if not palabras_previas:
-                                tcr_objs = [
-                                    TotalCountReport(report=r, word=palabra, quantity=cantidad)
-                                    for palabra, cantidad in conteo.items()
-                                ]
-                                TotalCountReport.objects.bulk_create(tcr_objs, batch_size=500)
-                            else:
-                                for palabra, cantidad in conteo.items():
-                                    TotalCountReport.objects.update_or_create(
-                                        report=r, word=palabra, defaults={"quantity": cantidad}
-                                    )
-
-                            todas_afectadas = palabras_previas | palabras_actuales
-                            ws_id_rep = r.workspace_id
-                            if ws_id_rep not in palabras_pendientes_ws:
-                                palabras_pendientes_ws[ws_id_rep] = (r.workspace, set())
-                            palabras_pendientes_ws[ws_id_rep][1].update(todas_afectadas)
-
-                            procesados += 1
-
-                            if procesados % 25 == 0 or procesados == total:
-                                for ws, palabras_set in palabras_pendientes_ws.values():
-                                    if palabras_set:
-                                        sincronizar_palabras_total_count(palabras_set, workspace=ws)
-                                palabras_pendientes_ws.clear()
-                                self.stdout.write(f"  Progreso: {procesados}/{total} reportes reprocesados...")
-                    except Exception as e:
-                        errores += 1
-                        self.stdout.write(self.style.ERROR(f"Error al guardar reporte ID {r.id}: {e}"))
-        else:
-            for r in qs:
-                try:
-                    with transaction.atomic():
-                        if from_file and r.file and os.path.exists(r.file.path):
-                            texto = extraer_texto_pdf_inteligente(r.file.path)
-                        else:
-                            texto = r.extracted_text
-
-                        if not texto or not texto.strip():
-                            r.extracted_text = ""
-                            r.total_words = 0
-                            r.unique_words = 0
-                            r.total_sentences = 0
-                            r.avg_word_length = 0.0
-                            r.avg_sentence_length = 0.0
-                            r.inflesz_score = 0.0
-                            r.total_syllables = 0
-                            r.technical_words_count = 0
-                            r.save()
-                            procesados += 1
-                            continue
-
-                        # Limpieza estructural
-                        texto = limpiar_texto_estructural(texto)
-                        r.extracted_text = texto
-
-                        # Métricas de complejidad actualizadas
-                        metricas = calcular_metricas_complejidad(texto)
-                        r.total_words = metricas.get("total_words", 0)
-                        r.unique_words = metricas.get("unique_words", 0)
-                        r.total_sentences = metricas.get("total_sentences", 0)
-                        r.avg_word_length = metricas.get("avg_word_length", 0)
-                        r.avg_sentence_length = metricas.get("avg_sentence_length", 0)
-                        r.inflesz_score = metricas.get("inverted_inflesz", 0)
-                        r.total_syllables = metricas.get("total_syllables", 0)
-
-                        r.technical_words_count = contar_palabras_tecnicas(
-                            texto, r.year, workspace=r.workspace
-                        )
-                        r.save()
-
-                        # Re-conteo con nuevo motor de palabras
-                        palabras_previas = set(
-                            TotalCountReport.objects.filter(report=r).values_list("word", flat=True)
-                        )
-                        conteo = count_words(texto)
-                        palabras_actuales = set(conteo.keys())
-
-                        # Eliminar palabras previas que ya no existan
-                        palabras_eliminadas = palabras_previas - palabras_actuales
-                        if palabras_eliminadas:
-                            TotalCountReport.objects.filter(report=r, word__in=palabras_eliminadas).delete()
-
-                        # Actualizar conteos por reporte de forma optimizada
-                        if not palabras_previas:
-                            tcr_objs = [
-                                TotalCountReport(report=r, word=palabra, quantity=cantidad)
-                                for palabra, cantidad in conteo.items()
-                            ]
-                            TotalCountReport.objects.bulk_create(tcr_objs, batch_size=500)
-                        else:
-                            for palabra, cantidad in conteo.items():
-                                TotalCountReport.objects.update_or_create(
-                                    report=r, word=palabra, defaults={"quantity": cantidad}
-                                )
-
-                        # Acumular palabras afectadas para sincronización por lotes
-                        todas_afectadas = palabras_previas | palabras_actuales
-                        ws_id = r.workspace_id
-                        if ws_id not in palabras_pendientes_ws:
-                            palabras_pendientes_ws[ws_id] = (r.workspace, set())
-                        palabras_pendientes_ws[ws_id][1].update(todas_afectadas)
-
-                        procesados += 1
-
-                        # Sincronizar TotalCount periódicamente cada 25 reportes para rendimiento óptimo
-                        if procesados % 25 == 0:
-                            for ws, palabras_set in palabras_pendientes_ws.values():
-                                if palabras_set:
-                                    sincronizar_palabras_total_count(palabras_set, workspace=ws)
-                            palabras_pendientes_ws.clear()
-                            self.stdout.write(f"  Progreso: {procesados}/{total} reportes reprocesados...")
-
-                except Exception as e:
-                    errores += 1
-                    self.stdout.write(self.style.ERROR(f"Error en reporte ID {r.id} ({r.name}): {e}"))
-
-        # Sincronizar palabras residuales pendientes
-        for ws, palabras_set in palabras_pendientes_ws.values():
-            if palabras_set:
-                sincronizar_palabras_total_count(palabras_set, workspace=ws)
-        palabras_pendientes_ws.clear()
-
-        self.stdout.write(self.style.SUCCESS(f"\n✓ Reprocesamiento completado: {procesados} exitosos, {errores} errores."))
-
+                        if error:
+                            raise ValueError(error)
+                        words = result[1]["total_words"]
+                        if report.total_words and words < report.total_words / 2:
+                            raise ValueError("Reducción superior al 50 %. Requiere revisión.")
+                        if apply:
+                            save_analysis(report, result)
+                        self.stdout.write(f"{report.pk}: {words} palabras")
+                        ok += 1
+                    except Exception as exc:
+                        failed += 1
+                        self.stderr.write(f"{report.pk}: {exc}")
+        finally:
+            if pool:
+                pool.close()
+                pool.join()
+        self.stdout.write(f"Aptos: {ok}. Omitidos: {skipped}. Guardados: {ok if apply else 0}.")
+        if failed:
+            raise CommandError(f"{failed} documentos sin actualizar. Revise los errores.")

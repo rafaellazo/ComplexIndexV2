@@ -1,4 +1,5 @@
 import os
+import hashlib
 import re
 import zipfile
 from collections import Counter
@@ -8,10 +9,10 @@ from django.db import transaction
 from django.db.models import Sum
 from django.core.files import File
 
-from .models import TotalCountReport, Report, TotalCount
+from .models import ConcealmentReview, TotalCountReport, Report, TotalCount
 from .stopwords import STOPWORDS_ES
 from .utils import (
-    quitar_tildes, 
+    CONTROL, quitar_tildes,
     extraer_texto_pdf_inteligente, 
     encontrar_compañia_año,
     calcular_metricas_complejidad,
@@ -107,89 +108,131 @@ def sincronizar_palabras_total_count(palabras, workspace=None):
 
 # --- Funciones principales ---
 
-def process_report(report_path: str, report_instance: Report) -> dict:
-    """
-    Procesa un reporte PDF individual:
-    - Extrae texto digital u OCR si corresponde.
-    - Calcula métricas lingüísticas y de complejidad.
-    - Actualiza TotalCountReport y sincroniza TotalCount sin duplicaciones para su espacio de trabajo.
-    - Ejecutado en transacción atómica para consistencia total.
-    """
+ENGINE_VERSION = "2026.12.1"
+MIN_WORDS = 20
+
+
+def _same_file(upload, existing):
+    if not existing or not os.path.isfile(existing.path) or existing.size != upload.size:
+        return False
+
+    def checksum(stream):
+        h = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+        return h.digest()
+
+    upload.seek(0)
+    with open(existing.path, "rb") as stream:
+        matches = checksum(upload) == checksum(stream)
+    upload.seek(0)
+    return matches
+
+
+def analyze(text):
+    if CONTROL.search(text):
+        raise ValueError("Texto con caracteres de control. Revisar OCR.")
+    text = limpiar_texto_estructural(text)
+    text = "\n\n".join(part.replace("\n", " ") for part in re.split(r"\n\s*\n", text))
+    metrics = calcular_metricas_complejidad(text)
+    if metrics["total_words"] < MIN_WORDS:
+        raise ValueError("Menos de 20 palabras útiles. Revisar el archivo y el OCR.")
+    counts = count_words(text)
+    if not counts:
+        raise ValueError("Sin términos válidos para conteo. Revisar el documento.")
+    return text, metrics, counts
+
+
+@transaction.atomic
+def save_analysis(report, result, *, upload=False):
+    """Confirma texto, métricas, detalle y consolidado en la misma transacción."""
+    text, metrics, counts = result
+    if report.pk:
+        if ConcealmentReview.objects.filter(report=report).exists():
+            raise ValueError("El reporte tiene revisiones manuales. Se conserva sin cambios.")
+        if not Report.objects.filter(pk=report.pk, workspace=report.workspace,
+                                     file=report.file.name, extracted_text=report.extracted_text,
+                                     total_words=report.total_words, company_id=report.company_id,
+                                     year=report.year).exists():
+            raise ValueError("El reporte cambió durante el análisis. Repita la operación.")
+    if report.company_id and report.company.workspace_id != report.workspace_id:
+        raise ValueError("La empresa pertenece a otro espacio.")
+    if upload and (not report.company_id or not report.year):
+        company, year = encontrar_compañia_año(text, workspace=report.workspace)
+        report.company = report.company or company
+        report.year = report.year or year
+    report.extracted_text = text
+    for key in ("total_words", "unique_words", "total_sentences", "total_syllables",
+                "avg_word_length", "avg_sentence_length"):
+        setattr(report, key, metrics[key])
+    report.inflesz_score = metrics["inverted_inflesz"]
+    report.technical_words_count = contar_palabras_tecnicas(text, report.year, workspace=report.workspace)
+    if upload:
+        others = Report.objects.filter(workspace=report.workspace, company=report.company,
+                                       year=report.year).exclude(pk=report.pk).only("file")
+        if any(_same_file(upload, other.file) for other in others):
+            raise ValueError("Este archivo ya existe para la misma empresa y período.")
+        if not report.pk or not _same_file(upload, report.file):
+            report.file = upload
+    report.save()
+    previous = {row.word: row for row in TotalCountReport.objects.filter(report=report)}
+    stale = sorted(previous.keys() - counts.keys())
+    for start in range(0, len(stale), 500):
+        TotalCountReport.objects.filter(report=report, word__in=stale[start:start+500]).delete()
+    create, update = [], []
+    for word, qty in counts.items():
+        old = previous.get(word)
+        if old is None:
+            create.append(TotalCountReport(report=report, word=word, quantity=qty))
+        elif old.quantity != qty:
+            old.quantity = qty
+            update.append(old)
+    TotalCountReport.objects.bulk_create(create, batch_size=250)
+    TotalCountReport.objects.bulk_update(update, ["quantity"], batch_size=250)
+    sincronizar_palabras_total_count(previous.keys() | counts.keys(), workspace=report.workspace)
+
+
+def process_report(report_path, report_instance, *, filename=None):
     try:
-        with transaction.atomic():
-            texto = extraer_texto_pdf_inteligente(report_path)
-            if not texto or not texto.strip():
-                report_instance.save()
-                return {
-                    "success": False,
-                    "warning": "No se pudo extraer texto digital del documento PDF. Podría tratarse de un archivo protegido, vacío o escaneado sin OCR.",
-                    "total_words": 0
-                }
+        result = analyze(extraer_texto_pdf_inteligente(report_path))
+        if filename:
+            with open(report_path, "rb") as stream:
+                save_analysis(report_instance, result, upload=File(stream, name=filename))
+        else:
+            save_analysis(report_instance, result)
+        return {"success": True, "total_words": report_instance.total_words,
+                "unique_words": report_instance.unique_words}
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
 
-            texto = limpiar_texto_estructural(texto)
-            texto = re.sub(r'\n\s*\n', '<<PARA>>', texto)
-            texto = texto.replace('\n', ' ')
-            texto = texto.replace('<<PARA>>', '\n\n')
-            report_instance.extracted_text = texto
-            company, year = encontrar_compañia_año(texto, workspace=report_instance.workspace)
 
-            if not report_instance.name:
-                report_instance.name = os.path.basename(report_path)
-            if not report_instance.company and company:
-                report_instance.company = company
-            if not report_instance.year and year:
-                report_instance.year = year
+def process_upload(upload, report):
+    # Cerrar antes de abrir con PyMuPDF, también en Windows.
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "candidate.pdf")
+        with open(path, "wb") as stream:
+            for chunk in upload.chunks():
+                stream.write(chunk)
+        return process_report(path, report, filename=os.path.basename(upload.name))
 
-            # Calcular métricas de complejidad
-            metricas = calcular_metricas_complejidad(texto)
-            report_instance.total_words = metricas.get("total_words", 0)
-            report_instance.unique_words = metricas.get("unique_words", 0)
-            report_instance.total_sentences = metricas.get("total_sentences", 0)
-            report_instance.avg_word_length = metricas.get("avg_word_length", 0)
-            report_instance.avg_sentence_length = metricas.get("avg_sentence_length", 0)
-            report_instance.inflesz_score = metricas.get("inverted_inflesz", 0)
-            report_instance.total_syllables = metricas.get("total_syllables", 0)
 
-            # Contar palabras técnicas aisladas por espacio de trabajo
-            report_instance.technical_words_count = contar_palabras_tecnicas(
-                texto, report_instance.year, workspace=report_instance.workspace
-            )
-            report_instance.save()
-
-            # Obtener palabras anteriores asociadas a este reporte (si se está sobrescribiendo)
-            palabras_previas = set(
-                TotalCountReport.objects.filter(report=report_instance).values_list("word", flat=True)
-            )
-
-            conteo = count_words(texto)
-            palabras_actuales = set(conteo.keys())
-
-            # Eliminar palabras previas que ya no existan en el nuevo texto
-            palabras_eliminadas = palabras_previas - palabras_actuales
-            if palabras_eliminadas:
-                TotalCountReport.objects.filter(report=report_instance, word__in=palabras_eliminadas).delete()
-
-            # Actualizar o crear registros por reporte
-            for palabra, cantidad in conteo.items():
-                TotalCountReport.objects.update_or_create(
-                    report=report_instance, word=palabra, defaults={"quantity": cantidad}
-                )
-
-            # Sincronizar TotalCount de forma exacta para todas las palabras afectadas en el workspace
-            todas_afectadas = palabras_previas | palabras_actuales
-            sincronizar_palabras_total_count(todas_afectadas, workspace=report_instance.workspace)
-
-            return {
-                "success": True,
-                "total_words": report_instance.total_words,
-                "unique_words": report_instance.unique_words,
-                "message": f"Reporte '{report_instance.name}' procesado correctamente ({report_instance.total_words} palabras)."
-            }
-    except Exception as e:
-        return {
-            "success": False,
-            "error": str(e)
-        }
+def process_zip_item(path, company, overwrite, workspace):
+    name = os.path.basename(path)
+    candidates = Report.objects.filter(workspace=workspace, name=name)
+    if company:
+        candidates = candidates.filter(company=company)
+    matches = list(candidates[:2])
+    if matches and not overwrite:
+        return None, {"skipped": True}
+    if matches and not company and matches[0].company_id:
+        raise ValueError("Seleccione la empresa antes de sobrescribir desde un ZIP.")
+    if len(matches) > 1:
+        raise ValueError("Hay varios reportes con el mismo nombre. Revise la empresa.")
+    with open(path, "rb") as stream:
+        if stream.read(5) != b"%PDF-":
+            raise ValueError("El archivo no tiene cabecera PDF.")
+    report = matches[0] if matches else Report(workspace=workspace, company=company, name=name)
+    return report, process_report(path, report, filename=name)
 
 
 def process_zip(zip_path: str, company=None, overwrite=False, workspace=None) -> dict:
@@ -217,28 +260,10 @@ def process_zip(zip_path: str, company=None, overwrite=False, workspace=None) ->
                 file_path = os.path.join(root, filename)
 
                 try:
-                    # Validar si ya existe un reporte con el mismo nombre para la empresa en el espacio de trabajo
-                    existing_report = None
-                    if company:
-                        existing_report = Report.objects.filter(workspace=workspace, company=company, name=filename).first()
-                    else:
-                        existing_report = Report.objects.filter(workspace=workspace, name=filename).first()
-
-                    if existing_report and not overwrite:
+                    report, res = process_zip_item(file_path, company, overwrite, workspace)
+                    if res.get("skipped"):
                         skipped += 1
                         continue
-
-                    with open(file_path, "rb") as f:
-                        django_file = File(f)
-                        if existing_report and overwrite:
-                            report = existing_report
-                            report.file.save(filename, django_file, save=False)
-                        else:
-                            report = Report(workspace=workspace, company=company, name=filename)
-                            report.file.save(filename, django_file, save=False)
-                        report.save()
-
-                    res = process_report(report.file.path, report)
                     if res.get("success"):
                         processed += 1
                     elif res.get("warning"):

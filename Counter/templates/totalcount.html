@@ -38,7 +38,7 @@
             </p>
         </div>
 
-        <a href="{% url 'export_excel' %}?selected_year={{ request.GET.selected_year }}&company={{ request.GET.company }}&selected_list={{ request.GET.selected_list }}"
+        <a href="{% url 'export_excel' %}?selected_year={{ request.GET.selected_year }}&company={{ request.GET.company }}&selected_list={{ request.GET.selected_list|urlencode }}"
            title="{% trans 'Exportar a Excel' %}"
            class="secondary-action inline-flex items-center gap-2 self-start lg:self-end">
             <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -79,9 +79,11 @@
             <select name="selected_list" id="expert_lists" data-custom-select="true" class="eli-input">
                 <option value="">{% trans "Todas las listas" %}</option>
                 {% for expert_list in expert_lists %}
-                    <option value="{{ expert_list.name }}" {% if expert_list.name == selected_list_name %}selected{% endif %}>
-                        {{ expert_list.name }}
+                    {% with key=expert_list.pk|stringformat:"s" %}
+                    <option value="id:{{ key }}" {% if "id:"|add:key == selected_list_name or expert_list.name == selected_list_name %}selected{% endif %}>
+                        {{ expert_list.name }} · {{ expert_list.expert.user.get_full_name|default:expert_list.expert.user.username }}
                     </option>
+                    {% endwith %}
                 {% endfor %}
             </select>
         </div>
@@ -105,6 +107,14 @@
         {% endif %}
     </form>
 
+    {% if excluded_count %}
+    <p role="status" class="mt-4 text-sm">
+        {% trans "Reportes excluidos de ambos cálculos por datos incompletos o texto dudoso" %}: {{ excluded_count }}.
+    </p>
+    {% endif %}
+    {% if selected_list_name %}
+    <p class="mt-2 text-sm">{% trans "El filtro de lista se aplica al conteo de términos. La complejidad se calcula sobre cada documento completo." %}</p>
+    {% endif %}
     <!-- Pestañas para Conteo Total e Índice de Complejidad -->
     <div class="mt-8">
         <!-- Botones de pestañas -->
@@ -366,9 +376,9 @@
                             <span>{% trans "Interpretación de Ejes Léxicos (0 a 1)" %}</span>
                         </h3>
                         <ul class="mt-2.5 space-y-1.5 text-[10px] leading-5 text-[var(--muted)]">
-                            <li><strong class="font-semibold text-[var(--ink)]">{% trans "Diversidad" %}:</strong> {% trans "Mayor a 0.7 indica vocabulario muy amplio y especializado." %}</li>
+                            <li><strong class="font-semibold text-[var(--ink)]">{% trans "Diversidad" %}:</strong> {% trans "Palabras léxicas distintas divididas para el total de palabras léxicas." %}</li>
                             <li><strong class="font-semibold text-[var(--ink)]">{% trans "Legibilidad" %}:</strong> {% trans "Mayor a 0.7 indica texto fluido y claro; menor a 0.3 indica alta opacidad." %}</li>
-                            <li><strong class="font-semibold text-[var(--ink)]">{% trans "Densidad Técnica" %}:</strong> {% trans "Frecuencia de términos jurídicos o corporativos." %}</li>
+                            <li><strong class="font-semibold text-[var(--ink)]">{% trans "Densidad Técnica" %}:</strong> {% trans "Términos técnicos distintos del espacio divididos para el total de palabras léxicas." %}</li>
                         </ul>
                     </div>
                 </div>
@@ -584,6 +594,7 @@ function toggleFormulaLegend() {
     let currentRankFilter = 'all';
     let currentSearchTerm = '';
     let debounceTimer = null;
+    let requestNumber = 0;
 
     const searchInput = document.getElementById('wordSearchInput');
     const clearSearchBtn = document.getElementById('clearWordSearchBtn');
@@ -594,6 +605,7 @@ function toggleFormulaLegend() {
     const totalWordsStat = document.getElementById('totalWordsStat');
 
     async function fetchWords() {
+        const requestId = ++requestNumber;
         tableBody.style.opacity = '0.4';
         const params = new URLSearchParams(window.location.search);
         params.set('ajax', '1');
@@ -604,13 +616,13 @@ function toggleFormulaLegend() {
         params.set('rank', currentRankFilter);
         params.set('sort', currentSortColumn);
         params.set('dir', currentSortAsc ? 'asc' : 'desc');
-        params.set('global_avg', '{{ average }}');
 
         try {
             const resp = await fetch(`{% url 'totalcount' %}?${params.toString()}`, {
                 headers: { 'X-Requested-With': 'XMLHttpRequest' }
             });
             const data = await resp.json();
+            if (requestId !== requestNumber) return;
             tableBody.style.opacity = '1';
 
             if (!data.success || !data.words || data.words.length === 0) {
@@ -775,6 +787,7 @@ function toggleFormulaLegend() {
     let currentSortAsc = true;
     let currentSearchTerm = '';
     let debounceTimer = null;
+    let requestNumber = 0;
 
     const searchInput = document.getElementById('complexitySearchInput');
     const clearSearchBtn = document.getElementById('clearComplexitySearchBtn');
@@ -784,6 +797,7 @@ function toggleFormulaLegend() {
     const noMatchRow = document.getElementById('noComplexityMatchRow');
 
     async function fetchComplexity() {
+        const requestId = ++requestNumber;
         tableBody.style.opacity = '0.4';
         const params = new URLSearchParams(window.location.search);
         params.set('ajax', '1');
@@ -799,6 +813,7 @@ function toggleFormulaLegend() {
                 headers: { 'X-Requested-With': 'XMLHttpRequest' }
             });
             const data = await resp.json();
+            if (requestId !== requestNumber) return;
             tableBody.style.opacity = '1';
 
             if (!data.success || !data.reports || data.reports.length === 0) {

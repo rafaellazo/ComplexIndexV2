@@ -1,12 +1,13 @@
 from django.utils.translation import gettext_lazy as _
 import zipfile
+from datetime import date
 from django import forms
 from .models import Report, Company, ExpertWord
 
 
 YEAR_CHOICES = [
     ("", _("Detección automática desde el documento")),
-] + [(str(y), str(y)) for y in range(2025, 2015, -1)]
+] + [(str(y), str(y)) for y in range(date.today().year, 2015, -1)]
 
 
 class IndividualReportUploadForm(forms.ModelForm):
@@ -110,6 +111,8 @@ class IndividualReportUploadForm(forms.ModelForm):
             query = Report.objects.filter(company=company, year=year)
             if self.workspace:
                 query = query.filter(workspace=self.workspace)
+            if overwrite and query.count() > 1:
+                raise forms.ValidationError("Hay varios reportes para esta empresa y año. Revise antes de sustituir.")
             existing = query.first()
             if existing and not overwrite:
                 empresa_nombre = company.name.strip()
