@@ -172,8 +172,13 @@ def save_analysis(report, result, *, upload=False):
                                        year=report.year).exclude(pk=report.pk).only("file")
         if any(_same_file(upload, other.file) for other in others):
             raise ValueError("Este archivo ya existe para la misma empresa y período.")
+        if report.pk and report.archived_copies.exists() and not _same_file(upload, report.file):
+            raise ValueError("El reporte representa copias archivadas. No se sustituyó el PDF.")
         if not report.pk or not _same_file(upload, report.file):
             report.file = upload
+    if report.duplicate_of_id:
+        raise ValueError("Copia archivada. Use el reporte principal.")
+    report.needs_review = False
     report.save()
     previous = {row.word: row for row in TotalCountReport.objects.filter(report=report)}
     stale = sorted(previous.keys() - counts.keys())
@@ -218,7 +223,7 @@ def process_upload(upload, report):
 
 def process_zip_item(path, company, overwrite, workspace):
     name = os.path.basename(path)
-    candidates = Report.objects.filter(workspace=workspace, name=name)
+    candidates = Report.objects.filter(workspace=workspace, name=name, duplicate_of__isnull=True)
     if company:
         candidates = candidates.filter(company=company)
     matches = list(candidates[:2])

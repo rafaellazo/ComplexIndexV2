@@ -28,7 +28,7 @@ def index_view(request):
 def get_recent_reports_data(current_ws, limit=5):
     """Retorna los expedientes más recientes del espacio con métricas calculadas."""
     recent_reports_qs = (
-        Report.objects.filter(workspace=current_ws)
+        Report.objects.filter(workspace=current_ws, duplicate_of__isnull=True)
         .select_related('company')
         .order_by('-upload_date', '-id')[:limit]
     )
@@ -201,7 +201,7 @@ def upload_view(request):
                 existing_report = None
                 if company and year:
                     query = Report.objects.filter(
-                        company=company, year=year, workspace=current_ws
+                        company=company, year=year, workspace=current_ws, duplicate_of__isnull=True
                     )
                     existing_report = query.first()
 
@@ -545,7 +545,7 @@ def comparative_analysis_view(request):
     if selected_company_id:
         company_reports = (
             Report.objects
-            .filter(company_id=selected_company_id, workspace=current_ws)
+            .filter(company_id=selected_company_id, workspace=current_ws, duplicate_of__isnull=True)
             .order_by("-year", "name")
         )
 
@@ -751,7 +751,7 @@ def reports_by_company(request):
     current_ws = get_active_workspace(request)
     reports = (
         Report.objects
-        .filter(company_id=company_id, workspace=current_ws)
+        .filter(company_id=company_id, workspace=current_ws, duplicate_of__isnull=True)
         .order_by("-year", "name")
     )
     data = []
@@ -774,7 +774,7 @@ def reports_by_year(request):
         return JsonResponse([], safe=False)
 
     current_ws = get_active_workspace(request)
-    reports_qs = Report.objects.filter(year=year, workspace=current_ws)
+    reports_qs = Report.objects.filter(year=year, workspace=current_ws, duplicate_of__isnull=True)
 
     reports = (
         reports_qs

@@ -8,7 +8,7 @@ from .utils import CONTROL, calcular_complejidad_general
 def eligible(reports):
     detail = TotalCountReport.objects.filter(report_id=OuterRef("pk"))
     return reports.filter(
-        Exists(detail), Q(company__isnull=True) | Q(company__workspace_id=F("workspace_id")),
+        Exists(detail), Q(duplicate_of__isnull=True, needs_review=False), Q(company__isnull=True) | Q(company__workspace_id=F("workspace_id")),
         total_words__gte=MIN_WORDS, unique_words__range=(1, F("total_words")),
         total_sentences__gt=0, total_syllables__gt=0, avg_word_length__gt=0,
         avg_sentence_length__gt=0, inflesz_score__range=(0, 1),

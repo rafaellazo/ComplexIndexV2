@@ -110,6 +110,11 @@ class Report(models.Model):
     name = models.CharField(max_length=255, null=True, blank=True)
     year = models.PositiveIntegerField(null=True, blank=True)
     file = models.FileField(upload_to="reportes/")
+    duplicate_of = models.ForeignKey(
+        "self", null=True, blank=True, editable=False,
+        on_delete=models.PROTECT, related_name="archived_copies",
+    )
+    needs_review = models.BooleanField(default=False, editable=False)
     upload_date = models.DateTimeField(auto_now_add=True)
     extracted_text = models.TextField(null=True, blank=True)
     total_syllables = models.PositiveIntegerField(null=True, blank=True)

@@ -94,7 +94,7 @@ class Command(BaseCommand):
             raise CommandError("El límite y los procesos deben ser positivos.")
         if sum(opts[k] for k in ("only_pending", "only_residual", "only_invalid")) > 1:
             raise CommandError("Seleccione solo un filtro de estado.")
-        qs = Report.objects.select_related("workspace", "company").order_by("pk")
+        qs = Report.objects.filter(duplicate_of__isnull=True).select_related("workspace", "company").order_by("pk")
         if ws is not None:
             qs = qs.filter(workspace_id=ws)
         if opts["report_ids"] is not None:

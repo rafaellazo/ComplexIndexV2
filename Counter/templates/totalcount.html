@@ -109,7 +109,9 @@
 
     {% if excluded_count %}
     <p role="status" class="mt-4 text-sm">
-        {% trans "Reportes excluidos de ambos cálculos por datos incompletos o texto dudoso" %}: {{ excluded_count }}.
+        {% trans "Reportes excluidos de ambos cálculos" %}: {{ excluded_count }}.
+        {% trans "Copias archivadas" %}: {{ copies }}.
+        {% trans "Pendientes de revisión" %}: {{ pending_count }}.
     </p>
     {% endif %}
     {% if selected_list_name %}

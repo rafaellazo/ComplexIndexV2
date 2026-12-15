@@ -192,3 +192,42 @@ class ProcessingTests(TestCase):
         Report.objects.update(extracted_text="residuo" + chr(1))
         call_command("reprocess_reports", only_invalid=True, apply=True, workspace_id=self.ws.pk)
         self.assertNotIn(chr(1), Report.objects.get().extracted_text)
+
+    def test_archive_same_content_and_period(self):
+        from .report_metrics import eligible
+        data = pdf()
+        self.upload(data)
+        first = Report.objects.get()
+        second = Report.objects.create(workspace=self.ws, company=self.company, year=2025,
+                                       file=SimpleUploadedFile("otra.pdf", data))
+        save_analysis(second, analyze(TEXT))
+        self.upload(data, year=2024)
+        reports = Report.objects.all()
+        opts = dict(workspace_id=self.ws.pk, preferred=str(first.pk), expected=1)
+        call_command("archive_copies", **opts)
+        self.assertEqual(eligible(reports).count(), 3)
+        call_command("archive_copies", apply=True, **opts)
+        second.refresh_from_db()
+        self.assertEqual(second.duplicate_of_id, first.pk)
+        self.assertTrue(Path(second.file.path).exists())
+        self.assertEqual(eligible(reports).count(), 2)
+        self.assertEqual(self.client.get(reverse("totalcount")).context["copies"], 1)
+        wb = openpyxl.load_workbook(io.BytesIO(self.client.get(reverse("export_excel")).content))
+        self.assertEqual(wb["Cobertura"]["B1"].value, 2)
+        self.assertEqual(wb["Cobertura"]["B7"].value, 1)
+        self.assertEqual(wb["Índice de complejidad"].max_row, 3)
+        from .main import process_upload
+        new = Report(workspace=self.ws, company=self.company, year=2025)
+        self.assertFalse(process_upload(SimpleUploadedFile("nombre.pdf", data), new)["success"])
+        self.assertEqual(reports.count(), 3)
+
+    def test_archive_failed_ocr(self):
+        from .report_metrics import eligible
+        data = pdf()
+        self.upload(data)
+        first = Report.objects.get()
+        Report.objects.create(workspace=self.ws, company=self.company, year=2025,
+                              file=SimpleUploadedFile("otra.pdf", data))
+        call_command("archive_copies", workspace_id=self.ws.pk, review=str(first.pk), apply=True)
+        self.assertFalse(eligible(Report.objects.all()).exists())
+        self.assertTrue(Report.objects.get(pk=first.pk).needs_review)
