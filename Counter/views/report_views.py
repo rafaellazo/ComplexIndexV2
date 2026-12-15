@@ -23,7 +23,7 @@ def report_view(request):
     reports_qs = (
         Report.objects
         .select_related("company")
-        .filter(workspace=current_ws)
+        .filter(workspace=current_ws, duplicate_of__isnull=True)
         .annotate(clean_company=Trim("company__name"))
     )
 
@@ -118,6 +118,8 @@ def delete_report(request, report_id):
         palabras_afectadas = list(
             TotalCountReport.objects.filter(report=report).values_list("word", flat=True)
         )
+        if report.duplicate_of_id or report.archived_copies.exists():
+            return HttpResponse("Registro vinculado a copias archivadas.", status=409)
         report.delete()
         # Sincronizar TotalCount exacto para eliminar palabras fantasma en el workspace
         sincronizar_palabras_total_count(palabras_afectadas, workspace=ws)
@@ -132,6 +134,8 @@ def update_report(request, report_id):
     try:
         data = json.loads(request.body)
         report = Report.objects.get(id=report_id, workspace=current_ws)
+        if report.duplicate_of_id or report.archived_copies.exists():
+            return JsonResponse({"success": False, "error": "Registro vinculado a copias archivadas."}, status=409)
         report.name = data.get("name", report.name)
         report.year = data.get("year", report.year)
         company_id = data.get("company")
@@ -161,7 +165,7 @@ def check_report_duplicate_view(request):
     try:
         report = Report.objects.filter(
             workspace=current_ws,
-            company_id=company_id,
+            duplicate_of__isnull=True, company_id=company_id,
             year=year
         ).first()
 

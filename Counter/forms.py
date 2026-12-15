@@ -108,7 +108,7 @@ class IndividualReportUploadForm(forms.ModelForm):
         overwrite = cleaned_data.get("overwrite")
 
         if company and year:
-            query = Report.objects.filter(company=company, year=year)
+            query = Report.objects.filter(company=company, year=year, duplicate_of__isnull=True)
             if self.workspace:
                 query = query.filter(workspace=self.workspace)
             if overwrite and query.count() > 1:
@@ -250,7 +250,7 @@ class ComparativeAnalysisForm(forms.Form):
         from django.db.models import Q
 
         # Denegar por defecto: sin espacio activo, año/lista/reportes vacíos.
-        reports_qs = Report.objects.filter(workspace=workspace)
+        reports_qs = Report.objects.filter(workspace=workspace, duplicate_of__isnull=True)
         self.fields["expert_list"].queryset = ExpertWord.objects.filter(
             workspace=workspace
         )

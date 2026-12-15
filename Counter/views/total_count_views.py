@@ -255,6 +255,8 @@ def total_count_view(request):
         "total_words_count": total_words_count,
         "companies": companies,
         "average": round(average, 2),
+        "copies": selected_reports(request).filter(duplicate_of__isnull=False).count(),
+        "pending_count": selected_reports(request).filter(duplicate_of__isnull=True).count() - total_complexity_count,
         "excluded_count": selected_reports(request).count() - total_complexity_count,
         "word_average": word_average,
         "expert_lists": expert_lists,
@@ -324,6 +326,9 @@ def export_total_count_excel(request):
     coverage.append(["Escala de legibilidad", "0 a 1. Los valores más altos indican mayor legibilidad."])
     coverage.append(["Frecuencias", "Términos después de aplicar los filtros léxicos."])
     coverage.append(["Complejidad", "Documento completo. No se limita a la lista de conteo."])
+    copies = selected_reports(request).filter(duplicate_of__isnull=False).count()
+    coverage.append(["Copias archivadas", copies])
+    coverage.append(["Pendientes de revisión", selected_reports(request).count() - copies - len(valid_ids(request))])
     coverage.column_dimensions["A"].width = 28
     coverage.column_dimensions["B"].width = 76
 
