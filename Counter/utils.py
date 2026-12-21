@@ -261,7 +261,8 @@ def extraer_texto_pdf_inteligente(path: str) -> str:
                     blank = image.getextrema()[0] >= 245
                     if not blank and pytesseract:
                         try:
-                            config = f'--tessdata-dir "{directory}"' if local else ""
+                            from .ocr_rescue import language_config
+                            config = language_config(directory if local else None)
                             alt = pytesseract.image_to_string(image, lang="spa", config=config, timeout=90).strip()
                             if _quality(alt) > score:
                                 best, score = alt, _quality(alt)
@@ -300,7 +301,13 @@ def extraer_texto_pdf_inteligente(path: str) -> str:
                                 continue
 
                     if not blank and ((scan and score < 8) or (not score and not digital)):
-                        raise ValueError(f"Página {page.number + 1} sin texto fiable. Revisar OCR.")
+                        from .ocr_rescue import recover_page
+                        rescue = recover_page(page, directory if local else None)
+                        if rescue == "" and score == 0 and not digital:
+                            continue
+                        if rescue is None or _quality(rescue) < 3:
+                            raise ValueError(f"Página {page.number + 1} sin texto fiable. Revisar OCR.")
+                        best = rescue
             if best:
                 pages.append(best)
     return "\n\n".join(pages)
